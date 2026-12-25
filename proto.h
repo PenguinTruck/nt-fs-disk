@@ -10,7 +10,10 @@
 #define BFS_IO (1u<<20)               /* largest read or write */
 #define BFS_MSG (BFS_IO+(128u<<10))   /* largest message body */
 enum { OP_GETATTR=1, OP_FGETATTR, OP_READDIR, OP_OPEN, OP_CLOSE, OP_READ, OP_WRITE, OP_APPEND, OP_TRUNC, OP_FTRUNC, OP_FSYNC,
-       OP_MKDIR, OP_UNLINK, OP_RMDIR, OP_RENAME, OP_UTIMENS, OP_READONLY, OP_STATFS, OP_READLINK, OP_SYMLINK, OP_LINK, OP_RESERVE };
+       OP_MKDIR, OP_UNLINK, OP_RMDIR, OP_RENAME, OP_UTIMENS, OP_READONLY, OP_STATFS, OP_READLINK, OP_SYMLINK, OP_LINK, OP_RESERVE,
+       /* nt-fs-agent only. FREEZE: stop the user's programs, write everything to disk, list the files in use ("flags TAB program TAB path" lines:
+        * w = cannot be written, d = cannot be deleted or renamed, r = cannot be read), then say goodbye. THAW: let the programs go on. SYNC: write everything to disk. */
+       OP_FREEZE, OP_THAW, OP_SYNC };
 #pragma pack(push,1)
 typedef struct { uint32_t magic, version; uint64_t instance; char token[64]; } BfsHello;                       /* guest -> host */
 typedef struct { uint32_t magic, version; uint64_t session; } BfsWelcome;                                       /* host -> guest */
@@ -21,5 +24,7 @@ typedef struct { BfsAttr st; uint32_t nlen; } BfsDirent;                        
 #pragma pack(pop)
 /* err of a reply without a request, or instead of carrying one out: this side is leaving, everything it did is saved, the request was not done */
 #define BFS_LEAVING 0xFFFFFFFEu
+/* hello with this version: only asks whether the host still has connections of this instance (welcome.session 1 or 0). A VM brought back from a saved state does not notice that its connections are gone */
+#define BFS_ASK (BFS_VERSION|0x10000)
 enum { BO_READ=1, BO_WRITE=2, BO_CREATE=4, BO_EXCL=8, BO_TRUNC=16, BO_READONLY=32 };
 #endif

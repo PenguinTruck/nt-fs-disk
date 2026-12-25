@@ -5,8 +5,10 @@
  * as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version.
  *
  * usage: nt-fs-disk (-t host:port | -u unixsocket) [-k tokenfile] [-i idle seconds before leaving] image.qcow2
+ *        nt-fs-disk --scratch layer.qcow2 ... image.qcow2   for a suspended Windows: the image is only read, every change goes to the throw-away layer
+ *        nt-fs-disk -c ...                      serve only if Windows was shut down cleanly, otherwise exit with 4
  *        nt-fs-disk --recover image.qcow2       undo a session that died half way; run it before Windows starts
- * exit codes: 0 ok, 1 failed, 2 wrong arguments, 3 image in use (Windows is running) */
+ * exit codes: 0 ok, 1 failed, 2 wrong arguments, 3 image in use (Windows is running), 4 not shut down cleanly (-c) */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <endian.h>
@@ -37,6 +39,7 @@
 #include <ntfs-3g/attrib.h>
 #include <ntfs-3g/device.h>
 #include <ntfs-3g/dir.h>
+#include <ntfs-3g/logfile.h>
 #include <ntfs-3g/logging.h>
 #include <ntfs-3g/ntfstime.h>
 #include <ntfs-3g/reparse.h>
@@ -50,18 +53,22 @@ int xpress(const uint8_t*,size_t,uint8_t*,size_t); int lzx(const uint8_t*,size_t
 #define TAG_LINK(t) ((t)==0xA000000Cu||(t)==0xA0000003u)
 enum { E_NOENT=2, E_PATH=3, E_ACCESS=5, E_HANDLE=6, E_NOMEM=8, E_PROTECT=19, E_SHARE=32, E_EXISTS=183, E_PARAM=87, E_NAME=123, E_NOTEMPTY=145, E_NOTDIR=267, E_ISDIR=336, E_FULL=112, E_IO=1117, E_FUNC=1, E_NOTLINK=4390, E_MANY=4 };
 static uint32_t we(void){ switch(errno){ case ENOENT:return E_NOENT; case EEXIST:return E_EXISTS; case ENOSPC:return E_FULL; case EACCES:case EPERM:return E_ACCESS; case ENOTDIR:return E_NOTDIR; case EISDIR:return E_ISDIR; case ENOTEMPTY:return E_NOTEMPTY; case ENOMEM:return E_NOMEM; case EINVAL:case ENAMETOOLONG:return E_NAME; case EROFS:return E_PROTECT; case EMLINK:return 1142; case EOPNOTSUPP:return 50; } fprintf(stderr,"nt-fs-disk: %s\n",strerror(errno)); return E_IO; }
-static const char*img; static char dir[PATH_MAX], raw[PATH_MAX+8], logp[PATH_MAX+16]; static pid_t qsd; static int dfd=-1; static int64_t poff, psize;
+static const char*img, *under;     /* under: with --scratch, the image below the layer */
+ static char dir[PATH_MAX], raw[PATH_MAX+8], logp[PATH_MAX+16]; static pid_t qsd; static int dfd=-1; static int64_t poff, psize;
 static ntfs_volume*vol; static int rw, intx, whyro; static double lastop, txstart; static pthread_mutex_t big=PTHREAD_MUTEX_INITIALIZER;
 static double now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec/1e9; }
 
 /* ---- the image: opened by qemu-storage-daemon, whose image lock also keeps a VM from starting meanwhile ---- */
 static int run(char*out,size_t n,char*const a[]){ int p[2]; if(pipe2(p,O_CLOEXEC))return -1; pid_t c=fork(); if(!c){ dup2(p[1],1); dup2(p[1],2); execvp(a[0],a); _exit(127); } close(p[1]); size_t k=0; ssize_t r; char sink[4096]; while((r=read(p[0],k<n-1?out+k:sink,k<n-1?n-1-k:sizeof sink))>0)if(k<n-1)k+=r; out[k]=0; close(p[0]); int st; waitpid(c,&st,0); return WIFEXITED(st)?WEXITSTATUS(st):-1; }
 #define RUN(o,...) run(o,sizeof o,(char*const[]){__VA_ARGS__,0})
+static void escp(char*o,size_t n,const char*p){ size_t j=0; for(;*p&&j<n-2;p++){ if(*p==',')o[j++]=','; o[j++]=*p; } o[j]=0; }
+static int make_layer(void){ static char o[65536]; if(!access(img,F_OK))return 0; if(RUN(o,"qemu-img","info","-U","--output=json",(char*)under)){ fprintf(stderr,"%s",o); return -1; } char*p=o,*q=0; while((p=strstr(p,"\"virtual-size\"")))q=p++; if(!q)return -1; char z[32]; snprintf(z,sizeof z,"%llu",strtoull(strchr(q,':')+1,0,10)); char t[PATH_MAX+8]; snprintf(t,sizeof t,"%s.new",img); int r=RUN(o,"qemu-img","create","-q","-u","-f","qcow2","-o","cluster_size=4k","-F","qcow2","-b",(char*)under,t,z); if(r||rename(t,img)){ fprintf(stderr,"nt-fs-disk: %s",o); return -1; } return 0; }
 static int start_image(void){
+    char lo[2*PATH_MAX+160]="",eu[PATH_MAX+64]; if(under){ if(make_layer())return -1; escp(eu,sizeof eu,under); snprintf(lo,sizeof lo,"driver=qcow2,node-name=u,read-only=on,force-share=on,file.driver=file,file.filename=%s",eu); }     /* a paused VM may still hold the image */
     int f=open(raw,O_CREAT|O_RDWR|O_CLOEXEC,0600); if(f<0)return -1; close(f);
-    char b1[PATH_MAX+128],b2[PATH_MAX+128],esc[PATH_MAX]; size_t j=0; for(const char*p=img;*p&&j<sizeof esc-2;p++){ if(*p==',')esc[j++]=','; esc[j++]=*p; } esc[j]=0;
+    char b1[PATH_MAX+128],b2[PATH_MAX+128],esc[PATH_MAX]; escp(esc,sizeof esc,img);
     snprintf(b1,sizeof b1,"driver=file,node-name=f,filename=%s,discard=unmap",esc); snprintf(b2,sizeof b2,"type=fuse,id=e,node-name=q,mountpoint=%s,writable=on",raw);
-    pid_t me=getpid(); qsd=fork(); if(!qsd){ prctl(PR_SET_PDEATHSIG,SIGTERM); if(getppid()!=me)_exit(1); sigset_t s; sigemptyset(&s); sigprocmask(SIG_SETMASK,&s,0); setpgid(0,0); execlp("qemu-storage-daemon","qemu-storage-daemon","--blockdev",b1,"--blockdev","driver=qcow2,node-name=q,file=f,discard=unmap","--export",b2,(char*)0); _exit(127); }
+    pid_t me=getpid(); qsd=fork(); if(!qsd){ prctl(PR_SET_PDEATHSIG,SIGTERM); if(getppid()!=me)_exit(1); sigset_t s; sigemptyset(&s); sigprocmask(SIG_SETMASK,&s,0); setpgid(0,0); if(under)execlp("qemu-storage-daemon","qemu-storage-daemon","--blockdev",lo,"--blockdev",b1,"--blockdev","driver=qcow2,node-name=q,file=f,discard=unmap,backing=u","--export",b2,(char*)0); else execlp("qemu-storage-daemon","qemu-storage-daemon","--blockdev",b1,"--blockdev","driver=qcow2,node-name=q,file=f,discard=unmap","--export",b2,(char*)0); _exit(127); }
     for(int i=0;i<500;i++){ int st; if(waitpid(qsd,&st,WNOHANG)==qsd){ qsd=0; if(WIFEXITED(st)&&WEXITSTATUS(st)==127){ fprintf(stderr,"nt-fs-disk: qemu-storage-daemon is not installed\n"); return -1; } fprintf(stderr,"nt-fs-disk: cannot open the image; is Windows running?\n"); return -2; }
         struct stat s; if(!stat(raw,&s)&&s.st_size>0)goto up; usleep(10000); }
     return -1;
@@ -79,6 +86,7 @@ static int find_partition(void){ uint8_t s[512],e[16384],b[16]; if(pread(dfd,s,5
  * log next to the image, applies them, and empties the log. Whenever we die, the volume is either as before the group or as after it. */
 #define PG 4096
 typedef struct { uint64_t no; uint8_t*b; } Pg; static Pg*pg; static size_t pcap,pn; static uint8_t*bm0; static int64_t bmn; static int inplace,direct;
+static int64_t lga,lgz;     /* where the Windows log lies, only set with --scratch: blanking all of it would be wasted writing there */
 static uint8_t*pfind(uint64_t no){ if(!pn)return 0; for(size_t i=no*0x9E3779B97F4A7C15ull&(pcap-1);pg[i].b;i=(i+1)&(pcap-1))if(pg[i].no==no)return pg[i].b; return 0; }
 static void pins(uint64_t no,uint8_t*b){ size_t i=no*0x9E3779B97F4A7C15ull&(pcap-1); while(pg[i].b)i=(i+1)&(pcap-1); pg[i].no=no; pg[i].b=b; }
 static uint8_t*padd(uint64_t no){ if((pn+1)*2>pcap){ Pg*o=pg; size_t oc=pcap; pcap=pcap?pcap*2:1024; pg=calloc(pcap,sizeof(Pg)); if(!pg)abort(); for(size_t i=0;i<oc;i++)if(o[i].b)pins(o[i].no,o[i].b); free(o); } uint8_t*b=malloc(PG); if(!b)abort(); pins(no,b); pn++; return b; }
@@ -87,7 +95,7 @@ static int wasfree(int64_t o){ if(!bm0||!vol)return 0; int64_t c=o/vol->cluster_
 static s64 dpos; static int dopen(struct ntfs_device*d,int f){ if((f&O_ACCMODE)==O_RDONLY)NDevSetReadOnly(d); NDevSetOpen(d); return 0; } static int dclose(struct ntfs_device*d){ NDevClearOpen(d); return 0; }
 static s64 dseek(struct ntfs_device*d,s64 o,int w){ (void)d; return dpos=w==SEEK_SET?o:w==SEEK_CUR?dpos+o:psize+o; }
 static s64 dpr(struct ntfs_device*d,void*b,s64 n,s64 o){ (void)d; s64 r=pread(dfd,b,n,poff+o); if(r>0&&pn)for(uint64_t p=o/PG;p*PG<(uint64_t)(o+r);p++){ uint8_t*x=pfind(p); if(!x)continue; s64 a=(s64)(p*PG)<o?o:(s64)(p*PG),z=(s64)(p*PG)+PG>o+r?o+r:(s64)(p*PG)+PG; memcpy((char*)b+(a-o),x+(a-p*PG),z-a); } return r; }
-static s64 dpw(struct ntfs_device*d,const void*b,s64 n,s64 o){ if(NDevReadOnly(d)){ errno=EROFS; return -1; } if(o<0||n>psize-o){ errno=EIO; return -1; } NDevSetDirty(d);
+static s64 dpw(struct ntfs_device*d,const void*b,s64 n,s64 o){ if(NDevReadOnly(d)){ errno=EROFS; return -1; } if(o<0||n>psize-o){ errno=EIO; return -1; } NDevSetDirty(d); if(lgz&&o>=lga&&o+n<=lgz){ s64 i=0; while(i<n&&((const uint8_t*)b)[i]==255)i++; if(i==n)return n; }
     for(s64 k=0;k<n;){ uint64_t p=(o+k)/PG; s64 in=(o+k)%PG,m=PG-in>n-k?n-k:PG-in; uint8_t*x=pfind(p);
         if(!x&&(inplace||wasfree(p*PG))){ s64 e=k+m; while(e<n&&!pfind((o+e)/PG)&&(inplace||wasfree(o+e)))e=e+PG>n?n:e+PG; for(s64 w=k;w<e;){ s64 q=pwrite(dfd,(const char*)b+w,e-w,poff+o+w); if(q<=0)return -1; w+=q; } direct=1; k=e; continue; }
         if(!x){ x=padd(p); if(m<PG&&pread(dfd,x,PG,poff+p*PG)!=PG)return -1; } memcpy(x+in,(const char*)b+k,m); k+=m; }
@@ -95,7 +103,7 @@ static s64 dpw(struct ntfs_device*d,const void*b,s64 n,s64 o){ if(NDevReadOnly(d
 static s64 drd(struct ntfs_device*d,void*b,s64 n){ s64 r=dpr(d,b,n,dpos); if(r>0)dpos+=r; return r; } static s64 dwr(struct ntfs_device*d,const void*b,s64 n){ s64 r=dpw(d,b,n,dpos); if(r>0)dpos+=r; return r; }
 static int dsync(struct ntfs_device*d){ NDevClearDirty(d); return 0; }     /* commit() decides when things become durable */ static int dstat(struct ntfs_device*d,struct stat*s){ (void)d; memset(s,0,sizeof*s); s->st_mode=S_IFREG; s->st_size=psize; return 0; } static int dioctl(struct ntfs_device*d,unsigned long r,void*a){ (void)d;(void)r;(void)a; errno=EOPNOTSUPP; return -1; }
 static struct ntfs_device_operations dops={.open=dopen,.close=dclose,.seek=dseek,.read=drd,.write=dwr,.pread=dpr,.pwrite=dpw,.sync=dsync,.stat=dstat,.ioctl=dioctl};
-static int mountv(int w){ struct ntfs_device*d=ntfs_device_alloc("image",0,&dops,0); if(!d)return -1; vol=ntfs_device_mount(d,w?0:NTFS_MNT_RDONLY); if(!vol){ int e=errno; ntfs_device_free(d); errno=e; return -1; } ntfs_set_ignore_case(vol); ntfs_set_shown_files(vol,TRUE,TRUE,FALSE); if(w)ntfs_open_secure(vol); return 0; }
+static int mountv(int w){ struct ntfs_device*d=ntfs_device_alloc("image",0,&dops,0); if(!d)return -1; vol=ntfs_device_mount(d,w?(under?NTFS_MNT_RECOVER|NTFS_MNT_IGNORE_HIBERFILE:0):NTFS_MNT_RDONLY); if(!vol){ int e=errno; ntfs_device_free(d); errno=e; return -1; } ntfs_set_ignore_case(vol); ntfs_set_shown_files(vol,TRUE,TRUE,FALSE); if(w)ntfs_open_secure(vol); return 0; }
 
 /* ---- paths and names ---- */
 static int to16(const char*s,size_t n,ntfschar*o,int max){ int k=0; const uint8_t*p=(const uint8_t*)s,*e=p+n; while(p<e){ unsigned c=*p++; int m=c<0x80?0:c>=0xF0&&c<0xF5?3:c>=0xE0&&c<0xF0?2:c>=0xC2&&c<0xE0?1:-1; if(m<0||e-p<m)return -1; if(m)c&=0x3f>>m; for(int i=0;i<m;i++){ if((p[0]&0xC0)!=0x80)return -1; c=c<<6|(*p++&0x3f); } if((m==2&&c<0x800)||(m==3&&(c<0x10000||c>0x10FFFF))||k+2>max)return -1; if(c>0xFFFF){ c-=0x10000; o[k++]=cpu_to_le16(0xD800|c>>10); o[k++]=cpu_to_le16(0xDC00|(c&0x3ff)); } else o[k++]=cpu_to_le16(c); } return k; }
@@ -142,11 +150,14 @@ static int checkpoint(void){ if(!intx)return 0; int e=cool(); e|=ntfs_inode_sync
 static void sweep(void);
 static void rofail(const char*why){ fprintf(stderr,"nt-fs-disk: read only: %s\n",why); whyro=E_PROTECT; pclear(); direct=0; intx=0; if(mountv(0)){ fprintf(stderr,"nt-fs-disk: lost the volume\n"); _exit(1); } }
 static uint32_t need_rw(void){ if(whyro)return whyro; if(!intx){ intx=1; txstart=now(); } if(rw)return 0; cool();
-    ntfs_inode*n=ntfs_inode_open(vol,FILE_LogFile); ntfs_attr*a=n?ntfs_attr_open(n,AT_DATA,AT_UNNAMED,0):0; runlist_element*l=a?ntfs_attr_find_vcn(a,0):0; lfoff=l&&l->lcn>0?poff+l->lcn*vol->cluster_size:0; if(a)ntfs_attr_close(a); if(n)ntfs_inode_close(n);
+    ntfs_inode*n=ntfs_inode_open(vol,FILE_LogFile); ntfs_attr*a=n?ntfs_attr_open(n,AT_DATA,AT_UNNAMED,0):0; runlist_element*l=a?ntfs_attr_find_vcn(a,0):0; lfoff=l&&l->lcn>0?poff+l->lcn*vol->cluster_size:0; if(under&&lfoff){ lga=l->lcn*vol->cluster_size; lgz=lga+l->length*vol->cluster_size; static char ff[16384]; memset(ff,255,sizeof ff); if(pwrite(dfd,ff,sizeof ff,lfoff)!=sizeof ff)lfoff=0; }     /* in the layer only: forget what Windows had not finished */ if(a)ntfs_attr_close(a); if(n)ntfs_inode_close(n);
     ntfs_umount(vol,FALSE); vol=0; if(!lfoff){ rofail("cannot find the Windows log"); return whyro; }
     if(mountv(1)){ int e=errno; rofail(e==EPERM?"Windows was not shut down cleanly, is hibernated or uses fast startup":e==EOPNOTSUPP?"Windows was not shut down cleanly":strerror(e)); return whyro; }
-    if(vol->flags&VOLUME_IS_DIRTY){ ntfs_umount(vol,FALSE); vol=0; rofail("Windows marked the volume for checking"); return whyro; }
+    if(!under&&vol->flags&VOLUME_IS_DIRTY){ ntfs_umount(vol,FALSE); vol=0; rofail("Windows marked the volume for checking"); return whyro; }
     if(loadbm())return E_NOMEM; rw=1; sweep(); return 0; }
+
+/* was Windows shut down properly? asked without writing anything */
+static int clean(void){ if(vol->flags&VOLUME_IS_DIRTY||ntfs_volume_check_hiberfile(vol,0))return 0; int ok=0; ntfs_inode*n=ntfs_inode_open(vol,FILE_LogFile); ntfs_attr*a=n?ntfs_attr_open(n,AT_DATA,AT_UNNAMED,0):0; RESTART_PAGE_HEADER*rp=0; if(a)ok=ntfs_check_logfile(a,&rp)&&ntfs_is_logfile_clean(a,rp); free(rp); if(a)ntfs_attr_close(a); if(n)ntfs_inode_close(n); return ok; }
 
 /* ---- attributes ---- */
 static uint32_t tagof(ntfs_inode*n){ uint32_t t=0; if(n->flags&FILE_ATTR_REPARSE_POINT){ s64 z; uint32_t*b=ntfs_attr_readall(n,AT_REPARSE_POINT,AT_UNNAMED,0,&z); if(b){ if(z>=8)t=le32toh(*b); free(b); } } return t; }
@@ -232,7 +243,7 @@ static uint32_t doit(C*c){
         s64 k=q->len?ntfs_attr_pwrite(hot.na,o,q->len,c->in):0; inplace=0; if(hot.na->allocated_size!=al||(hot.na->data_flags&ATTR_IS_SPARSE))grow(h->ref); if(k<0||(!k&&q->len))return we(); c->r.a=k; return 0; }
     case OP_TRUNC:case OP_FTRUNC:case OP_RESERVE: { if((s64)q->a<0)return E_PARAM; if(!(n=h?byref(h->ref):FULL(&c->a)))return we(); e=0; if(isdir(n))e=E_ISDIR; else if(!h&&(n->flags&FILE_ATTR_READONLY))e=E_ACCESS; else if(!(e=readable(n)))e=plainify(n); ntfs_attr*a=e?0:ntfs_attr_open(n,AT_DATA,AT_UNNAMED,0); if(!e&&!a)e=we();
         if(!e){ int r=0; grow(refof(n)); if(q->op!=OP_RESERVE)r=ntfs_attr_truncate(a,q->a); else if(!q->flags&&(s64)q->a>a->data_size)r=ntfs_attr_truncate_solid(a,q->a); if(r)e=we(); } if(a)ntfs_attr_close(a); if(!e)ntfs_inode_update_times(n,NTFS_UPDATE_MCTIME); if(ntfs_inode_close(n)&&!e)e=we(); return e; }
-    case OP_FSYNC: return checkpoint()?E_IO:0;
+    case OP_FSYNC: case OP_SYNC: return checkpoint()?E_IO:0;
     case OP_MKDIR: if((e=create(&c->a,S_IFDIR,&n)))return e; ntfs_inode_close(n); return 0;
     case OP_UNLINK: return unlink_(&c->a,0); case OP_RMDIR: return c->a.p[0]?unlink_(&c->a,1):E_ACCESS;
     case OP_RENAME: return rename_(&c->a,&c->b,q->flags);
@@ -261,8 +272,8 @@ static void*worker(void*x){ int w_=(int)(intptr_t)x; C*c=calloc(1,sizeof*c); c->
         if(tx(s,&hi,sizeof hi)&&rx(s,&w,sizeof w)&&w.magic==BFS_MAGIC&&w.version==BFS_VERSION){ pthread_mutex_lock(&big); if(w.session!=session){ session=w.session; for(int i=0;i<NH;i++)if(ht[i].used)hdrop(&ht[i]); } pthread_mutex_unlock(&big); pthread_mutex_lock(&cn[w_].m); cn[w_].s=s; pthread_mutex_unlock(&cn[w_].m);
             while(rx(s,&c->q,sizeof c->q)){ if(c->q.len>BFS_MSG||(c->q.len&&!rx(s,c->in,c->q.len)))break; c->r.len=0; c->r.a=0; pthread_mutex_lock(&cn[w_].m); pthread_mutex_lock(&big); c->r.err=doit(c); if(intx&&(now()-txstart>5||pn>16384))checkpoint(); lastop=now(); pthread_mutex_unlock(&big); if(c->r.err)c->r.len=0; int ok=tx(s,&c->r,sizeof c->r)&&tx(s,c->out,c->r.len); pthread_mutex_unlock(&cn[w_].m); if(!ok)break; } }
         pthread_mutex_lock(&cn[w_].m); cn[w_].s=-1; pthread_mutex_unlock(&cn[w_].m); close(s); usleep(200000); } return 0; }
-int main(int n,char**v){ int idle=0,only=0; for(int i=1;i<n;i++){ if(!strcmp(v[i],"--recover"))only=1; else if(!strcmp(v[i],"-t")&&i+1<n)snprintf(target,sizeof target,"%s",v[++i]); else if(!strcmp(v[i],"-u")&&i+1<n){ snprintf(target,sizeof target,"%s",v[++i]); isunix=1; } else if(!strcmp(v[i],"-i")&&i+1<n)idle=atoi(v[++i]); else if(!strcmp(v[i],"-k")&&i+1<n){ int f=open(v[++i],O_RDONLY); ssize_t k=f<0?-1:read(f,token,63); if(k<0){ perror(v[i]); return 2; } close(f); while(k&&(token[k-1]=='\n'||token[k-1]=='\r'))token[--k]=0; } else img=v[i]; }
-    static char full[PATH_MAX]; if(!img||(!only&&!target[0])){ fprintf(stderr,"usage: nt-fs-disk (-t host:port | -u unixsocket) [-k tokenfile] [-i idle seconds] image.qcow2\n       nt-fs-disk --recover image.qcow2\n"); return 2; } if(!realpath(img,full)){ perror(img); return 2; } img=full;
+int main(int n,char**v){ int idle=0,only=0,conly=0; const char*layer=0; for(int i=1;i<n;i++){ if(!strcmp(v[i],"--recover"))only=1; else if(!strcmp(v[i],"-c"))conly=1; else if(!strcmp(v[i],"--scratch")&&i+1<n)layer=v[++i]; else if(!strcmp(v[i],"-t")&&i+1<n)snprintf(target,sizeof target,"%s",v[++i]); else if(!strcmp(v[i],"-u")&&i+1<n){ snprintf(target,sizeof target,"%s",v[++i]); isunix=1; } else if(!strcmp(v[i],"-i")&&i+1<n)idle=atoi(v[++i]); else if(!strcmp(v[i],"-k")&&i+1<n){ int f=open(v[++i],O_RDONLY); ssize_t k=f<0?-1:read(f,token,63); if(k<0){ perror(v[i]); return 2; } close(f); while(k&&(token[k-1]=='\n'||token[k-1]=='\r'))token[--k]=0; } else img=v[i]; }
+    static char full[PATH_MAX]; if(!img||(!only&&!target[0])){ fprintf(stderr,"usage: nt-fs-disk (-t host:port | -u unixsocket) [-k tokenfile] [-i idle seconds] [-c | --scratch layer.qcow2] image.qcow2\n       nt-fs-disk --recover image.qcow2\n"); return 2; } if(!realpath(img,full)){ perror(img); return 2; } img=full; if(layer){ static char l2[PATH_MAX]; char t[PATH_MAX]; snprintf(t,sizeof t,"%s",layer); char*c=strrchr(t,'/'); const char*nm=strrchr(layer,'/'); nm=nm?nm+1:layer; if(c)*c=0; char d[PATH_MAX]; if(!realpath(c?(c==t?"/":t):".",d)||(size_t)snprintf(l2,sizeof l2,"%s/%s",d,nm)>=sizeof l2){ perror(layer); return 2; } under=img; img=l2; }
     const char*rt=getenv("XDG_RUNTIME_DIR"); uint64_t hsh=1469598103934665603ull; for(const char*p=img;*p;p++)hsh=(hsh^(uint8_t)*p)*1099511628211ull; snprintf(dir,sizeof dir,"%s/nt-fs-disk-%016llx",rt?rt:"/tmp",(unsigned long long)hsh); snprintf(raw,sizeof raw,"%s/disk",dir); snprintf(logp,sizeof logp,"%s.nt-fs-disk-log",img); static char o[4096]; if(mkdir(dir,0700)&&errno!=EEXIST){ perror(dir); return 1; } struct stat ds; if(lstat(dir,&ds)||!S_ISDIR(ds.st_mode)||ds.st_uid!=getuid()||(ds.st_mode&077)){ fprintf(stderr,"nt-fs-disk: %s is not ours\n",dir); return 1; }
     /* one session per image. The image server inherits this lock, so after a crash we wait here until it has let go of the image. */
     snprintf(o,sizeof o,"%.4000s.lock",dir); int lk=open(o,O_CREAT|O_RDWR|O_NOFOLLOW,0600); if(lk<0){ perror(o); return 1; } for(int i=0;flock(lk,LOCK_EX|LOCK_NB);i++){ if(i>=150){ fprintf(stderr,"nt-fs-disk: this image is already being served\n"); return 3; } usleep(100000); int w=open(raw,O_RDONLY|O_CLOEXEC|O_NONBLOCK); if(w>=0)close(w); /* wakes an image server that slept through its signal */ } RUN(o,"fusermount3","-uzq",raw);
@@ -270,6 +281,7 @@ int main(int n,char**v){ int idle=0,only=0; for(int i=1;i<n;i++){ if(!strcmp(v[i
     sigset_t ss; sigemptyset(&ss); sigaddset(&ss,SIGTERM); sigaddset(&ss,SIGINT); sigprocmask(SIG_BLOCK,&ss,0);
     int si=start_image(); if(si==-2){ stop_image(); return 3; } if(si||find_partition()){ fprintf(stderr,"nt-fs-disk: no readable Windows volume in this image\n"); stop_image(); return 1; } if(replay()){ stop_image(); return 1; } if(only){ stop_image(); return 0; }
     if(getrandom(&instance,8,0)!=8)return 1; instance|=1; for(int i=0;i<NH;i++)ht[i].gen=instance>>32; if(mountv(0)){ fprintf(stderr,"nt-fs-disk: no readable Windows volume in this image\n"); stop_image(); return 1; }
+    if(conly&&!clean()){ ntfs_umount(vol,FALSE); stop_image(); return 4; }
     lastop=now(); for(int i=0;i<NW;i++){ pthread_mutex_init(&cn[i].m,0); cn[i].s=-1; } for(int i=0;i<NW;i++){ pthread_t t; pthread_create(&t,0,worker,(void*)(intptr_t)i); pthread_detach(t); } fprintf(stderr,"nt-fs-disk ready\n");
     for(;;){ struct timespec t={0,300000000}; int s=sigtimedwait(&ss,0,&t); pthread_mutex_lock(&big); double id=now()-lastop; int used=0; if(idle&&id>idle)for(int i=0;i<NH;i++)used|=ht[i].used; int go=s>0||(idle&&id>idle&&!used); if(!go&&intx&&id>1)checkpoint(); pthread_mutex_unlock(&big); if(!go)continue;
         /* let running requests finish and take no more; a request that arrives now is answered with "leaving" and done by whoever comes next */

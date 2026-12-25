@@ -21,11 +21,13 @@ make
 | `-u socket` / `-t host:port` | where `nt-fs-host` listens |
 | `-k file` | shared token |
 | `-i seconds` | leave after being idle this long, unless files are open |
+| `-c` | check first: leave with code 4 instead of serving a disk that was not cleanly shut down |
+| `--scratch layer.qcow2` | serve through a throw-away layer: everything can be changed, the image is never written, not even when it belongs to a suspended VM. For showing the files of a sleeping Windows |
 | `--recover` | finish or drop an interrupted change, then exit |
 
 Stop it with `SIGTERM`; it saves everything first, then tells `nt-fs-host` that it is leaving, so requests that arrive meanwhile can safely be repeated elsewhere.
 
-Exit codes: 0 fine, 1 failed, 2 wrong arguments, 3 image in use (usually: Windows is running).
+Exit codes: 0 fine, 1 failed, 2 wrong arguments, 3 image in use (usually: Windows is running), 4 not cleanly shut down (`-c`).
 
 **After a crash, run `--recover` (or start `nt-fs-disk` again) before booting Windows.** A leftover `<image>.nt-fs-disk-log` file means this is still needed.
 
