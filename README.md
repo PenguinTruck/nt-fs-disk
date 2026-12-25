@@ -20,10 +20,12 @@ make
 |---|---|
 | `-u socket` / `-t host:port` | where `nt-fs-host` listens |
 | `-k file` | shared token |
-| `-i seconds` | leave after being idle this long |
+| `-i seconds` | leave after being idle this long, unless files are open |
 | `--recover` | finish or drop an interrupted change, then exit |
 
-Stop it with `SIGTERM`; it saves everything first.
+Stop it with `SIGTERM`; it saves everything first, then tells `nt-fs-host` that it is leaving, so requests that arrive meanwhile can safely be repeated elsewhere.
+
+Exit codes: 0 fine, 1 failed, 2 wrong arguments, 3 image in use (usually: Windows is running).
 
 **After a crash, run `--recover` (or start `nt-fs-disk` again) before booting Windows.** A leftover `<image>.nt-fs-disk-log` file means this is still needed.
 

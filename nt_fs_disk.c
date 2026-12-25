@@ -5,7 +5,8 @@
  * as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version.
  *
  * usage: nt-fs-disk (-t host:port | -u unixsocket) [-k tokenfile] [-i idle seconds before leaving] image.qcow2
- *        nt-fs-disk --recover image.qcow2       undo a session that died half way; run it before Windows starts */
+ *        nt-fs-disk --recover image.qcow2       undo a session that died half way; run it before Windows starts
+ * exit codes: 0 ok, 1 failed, 2 wrong arguments, 3 image in use (Windows is running) */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <endian.h>
@@ -61,11 +62,11 @@ static int start_image(void){
     char b1[PATH_MAX+128],b2[PATH_MAX+128],esc[PATH_MAX]; size_t j=0; for(const char*p=img;*p&&j<sizeof esc-2;p++){ if(*p==',')esc[j++]=','; esc[j++]=*p; } esc[j]=0;
     snprintf(b1,sizeof b1,"driver=file,node-name=f,filename=%s,discard=unmap",esc); snprintf(b2,sizeof b2,"type=fuse,id=e,node-name=q,mountpoint=%s,writable=on",raw);
     pid_t me=getpid(); qsd=fork(); if(!qsd){ prctl(PR_SET_PDEATHSIG,SIGTERM); if(getppid()!=me)_exit(1); sigset_t s; sigemptyset(&s); sigprocmask(SIG_SETMASK,&s,0); setpgid(0,0); execlp("qemu-storage-daemon","qemu-storage-daemon","--blockdev",b1,"--blockdev","driver=qcow2,node-name=q,file=f,discard=unmap","--export",b2,(char*)0); _exit(127); }
-    for(int i=0;i<500;i++){ int st; if(waitpid(qsd,&st,WNOHANG)==qsd){ qsd=0; fprintf(stderr,"nt-fs-disk: cannot open the image; is Windows running?\n"); return -1; }
+    for(int i=0;i<500;i++){ int st; if(waitpid(qsd,&st,WNOHANG)==qsd){ qsd=0; if(WIFEXITED(st)&&WEXITSTATUS(st)==127){ fprintf(stderr,"nt-fs-disk: qemu-storage-daemon is not installed\n"); return -1; } fprintf(stderr,"nt-fs-disk: cannot open the image; is Windows running?\n"); return -2; }
         struct stat s; if(!stat(raw,&s)&&s.st_size>0)goto up; usleep(10000); }
     return -1;
 up: dfd=open(raw,O_RDWR|O_CLOEXEC); return dfd<0?-1:0; }
-static void stop_image(void){ if(dfd>=0){ fsync(dfd); close(dfd); dfd=-1; } if(qsd>0){ kill(qsd,SIGTERM); waitpid(qsd,0,0); qsd=0; } char o[512]; RUN(o,"fusermount3","-uzq",raw); unlink(raw); rmdir(dir); }
+static void stop_image(void){ if(dfd>=0){ fsync(dfd); close(dfd); dfd=-1; } if(qsd>0){ /* it can miss a signal that arrives just before it goes to sleep, so ask again */ for(int i=0;;i++){ if(!(i%20))kill(qsd,i<2000?SIGTERM:SIGKILL); if(waitpid(qsd,0,WNOHANG))break; usleep(i<20?1000:5000); } qsd=0; } char o[512]; RUN(o,"fusermount3","-uzq",raw); unlink(raw); rmdir(dir); }
 /* the Windows volume is the largest NTFS partition */
 static int find_partition(void){ uint8_t s[512],e[16384],b[16]; if(pread(dfd,s,512,512)!=512)return -1; int64_t best=0;
     #define TRY(o,l) do{ int64_t O=(o),L=(l); if(L>best&&pread(dfd,b,16,O)==16&&!memcmp(b+3,"NTFS    ",8)){ best=L; poff=O; psize=L; } }while(0)
@@ -143,7 +144,7 @@ static void rofail(const char*why){ fprintf(stderr,"nt-fs-disk: read only: %s\n"
 static uint32_t need_rw(void){ if(whyro)return whyro; if(!intx){ intx=1; txstart=now(); } if(rw)return 0; cool();
     ntfs_inode*n=ntfs_inode_open(vol,FILE_LogFile); ntfs_attr*a=n?ntfs_attr_open(n,AT_DATA,AT_UNNAMED,0):0; runlist_element*l=a?ntfs_attr_find_vcn(a,0):0; lfoff=l&&l->lcn>0?poff+l->lcn*vol->cluster_size:0; if(a)ntfs_attr_close(a); if(n)ntfs_inode_close(n);
     ntfs_umount(vol,FALSE); vol=0; if(!lfoff){ rofail("cannot find the Windows log"); return whyro; }
-    if(mountv(1)){ int e=errno; rofail(e==EPERM?"Windows is hibernated or uses fast startup":e==EOPNOTSUPP?"Windows was not shut down cleanly":strerror(e)); return whyro; }
+    if(mountv(1)){ int e=errno; rofail(e==EPERM?"Windows was not shut down cleanly, is hibernated or uses fast startup":e==EOPNOTSUPP?"Windows was not shut down cleanly":strerror(e)); return whyro; }
     if(vol->flags&VOLUME_IS_DIRTY){ ntfs_umount(vol,FALSE); vol=0; rofail("Windows marked the volume for checking"); return whyro; }
     if(loadbm())return E_NOMEM; rw=1; sweep(); return 0; }
 
@@ -224,7 +225,7 @@ static uint32_t doit(C*c){
         if(!h->buf)return E_HANDLE; size_t k=0; while(h->pos+k<h->len){ BfsDirent d; memcpy(&d,h->buf+h->pos+k,sizeof d); if(k+sizeof d+d.nlen>BFS_IO)break; k+=sizeof d+d.nlen; } memcpy(c->out,h->buf+h->pos,k); h->pos+=k; c->r.len=k; c->r.a=id; if(h->pos>=h->len){ hdrop(h); c->r.a=0; } return 0; }
     case OP_OPEN: { n=FULL(&c->a); int made=0; if(!n){ if(errno!=ENOENT||!(q->flags&BO_CREATE))return we(); if((e=create(&c->a,S_IFREG,&n)))return e; made=1; if(q->flags&BO_READONLY){ n->flags|=FILE_ATTR_READONLY; NInoFileNameSetDirty(n); ntfs_inode_mark_dirty(n); } } else if(q->flags&BO_EXCL){ ntfs_inode_close(n); return E_EXISTS; }
         uint32_t t=tagof(n); if(isdir(n)&&!TAG_LINK(t))e=E_ISDIR; else if(!(e=readable(n))&&(q->flags&BO_WRITE)&&!made){ if(n->flags&FILE_ATTR_READONLY)e=E_ACCESS; else if(!(q->flags&BO_TRUNC)||t==TAG_WOF||(n->flags&FILE_ATTR_COMPRESSED))e=plainify(n); if(!e&&(q->flags&BO_TRUNC)){ grow(refof(n)); ntfs_attr*a=ntfs_attr_open(n,AT_DATA,AT_UNNAMED,0); if(!a||ntfs_attr_truncate(a,0))e=we(); if(a)ntfs_attr_close(a); ntfs_inode_update_times(n,NTFS_UPDATE_MCTIME); } }
-        Wof*w=0; if(!e&&tagof(n)==TAG_WOF&&!(w=wopen(n)))e=we(); u64 ref=refof(n); if(ntfs_inode_close(n)&&!e)e=we(); if(e){ wfree(w); return e; } if(!(c->r.a=hput(&h))){ wfree(w); return E_MANY; } h->ref=ref; h->fl=q->flags; h->w=w; return 0; }
+        Wof*w=0; if(!e&&tagof(n)==TAG_WOF&&!(w=wopen(n)))e=we(); u64 ref=refof(n); if(ntfs_inode_close(n)&&!e)e=we(); if(e){ wfree(w); return e; } if(!(c->r.a=hput(&h))){ wfree(w); return E_MANY; } h->ref=ref; h->fl=q->flags; h->w=w; memcpy(c->out,&ref,8); c->r.len=8; return 0; }
     case OP_CLOSE: hdrop(h); return 0;
     case OP_READ: { if(q->b>BFS_IO)return E_PARAM; if(warm(h->ref))return we(); if(h->w&&!(hot.ni->flags&FILE_ATTR_REPARSE_POINT)){ wfree(h->w); h->w=0; } int64_t k; if(h->w)k=wread(h->w,hot.ni,c->out,q->b,q->a); else k=q->a>=(uint64_t)hot.na->data_size?0:ntfs_attr_pread(hot.na,q->a,q->b,c->out); if(k<0)return we(); c->r.len=k; return 0; }
     case OP_WRITE:case OP_APPEND: { if(warm(h->ref))return we(); s64 o=q->op==OP_APPEND?hot.na->data_size:(s64)q->a; if(o<0)return E_PARAM; if(o>hot.na->data_size+(16<<20)&&ntfs_attr_truncate(hot.na,o))return we(); hot.dirty=1; s64 al=hot.na->allocated_size; inplace=NAttrNonResident(hot.na)&&!(hot.na->data_flags&(ATTR_COMPRESSION_MASK|ATTR_IS_SPARSE))&&o+q->len<=hot.na->initialized_size&&!grew(h->ref);     /* rewriting a file in place moves no metadata */
@@ -254,19 +255,23 @@ static int rx(int s,void*b,size_t n){ char*p=b; while(n){ ssize_t k=recv(s,p,n,0
 static int tx(int s,const void*b,size_t n){ const char*p=b; while(n){ ssize_t k=send(s,p,n,MSG_NOSIGNAL); if(k<0&&errno==EINTR)continue; if(k<=0)return 0; p+=k; n-=k; } return 1; }
 static int dial(void){ int s; if(isunix){ struct sockaddr_un a={.sun_family=AF_UNIX}; snprintf(a.sun_path,sizeof a.sun_path,"%.107s",target); s=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); if(!connect(s,(void*)&a,sizeof a))return s; }
     else { char h[256]; snprintf(h,sizeof h,"%.255s",target); char*c=strrchr(h,':'); if(!c)return -1; *c++=0; struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(atoi(c)),.sin_addr.s_addr=inet_addr(h)}; s=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0); int one=1; setsockopt(s,IPPROTO_TCP,TCP_NODELAY,&one,sizeof one); if(!connect(s,(void*)&a,sizeof a))return s; } close(s); return -1; }
-static void*worker(void*x){ (void)x; C*c=calloc(1,sizeof*c); c->in=malloc(BFS_MSG); c->out=malloc(BFS_MSG); while(!quit){ int s=dial(); if(s<0){ usleep(200000); continue; } BfsHello hi={BFS_MAGIC,BFS_VERSION,instance,{0}}; memcpy(hi.token,token,64); BfsWelcome w;
-        if(tx(s,&hi,sizeof hi)&&rx(s,&w,sizeof w)&&w.magic==BFS_MAGIC&&w.version==BFS_VERSION){ pthread_mutex_lock(&big); if(w.session!=session){ session=w.session; for(int i=0;i<NH;i++)if(ht[i].used)hdrop(&ht[i]); } pthread_mutex_unlock(&big);
-            while(rx(s,&c->q,sizeof c->q)){ if(c->q.len>BFS_MSG||(c->q.len&&!rx(s,c->in,c->q.len)))break; c->r.len=0; c->r.a=0; pthread_mutex_lock(&big); if(quit){ pthread_mutex_unlock(&big); break; } c->r.err=doit(c); if(intx&&(now()-txstart>5||pn>16384))checkpoint(); lastop=now(); pthread_mutex_unlock(&big); if(c->r.err)c->r.len=0; if(!tx(s,&c->r,sizeof c->r)||!tx(s,c->out,c->r.len))break; } }
-        close(s); usleep(200000); } return 0; }
+#define NW 8
+static struct { pthread_mutex_t m; int s; } cn[NW];     /* m: held while a request is carried out and answered */
+static void*worker(void*x){ int w_=(int)(intptr_t)x; C*c=calloc(1,sizeof*c); c->in=malloc(BFS_MSG); c->out=malloc(BFS_MSG); while(!quit){ int s=dial(); if(s<0){ usleep(200000); continue; } BfsHello hi={BFS_MAGIC,BFS_VERSION,instance,{0}}; memcpy(hi.token,token,64); BfsWelcome w;
+        if(tx(s,&hi,sizeof hi)&&rx(s,&w,sizeof w)&&w.magic==BFS_MAGIC&&w.version==BFS_VERSION){ pthread_mutex_lock(&big); if(w.session!=session){ session=w.session; for(int i=0;i<NH;i++)if(ht[i].used)hdrop(&ht[i]); } pthread_mutex_unlock(&big); pthread_mutex_lock(&cn[w_].m); cn[w_].s=s; pthread_mutex_unlock(&cn[w_].m);
+            while(rx(s,&c->q,sizeof c->q)){ if(c->q.len>BFS_MSG||(c->q.len&&!rx(s,c->in,c->q.len)))break; c->r.len=0; c->r.a=0; pthread_mutex_lock(&cn[w_].m); pthread_mutex_lock(&big); c->r.err=doit(c); if(intx&&(now()-txstart>5||pn>16384))checkpoint(); lastop=now(); pthread_mutex_unlock(&big); if(c->r.err)c->r.len=0; int ok=tx(s,&c->r,sizeof c->r)&&tx(s,c->out,c->r.len); pthread_mutex_unlock(&cn[w_].m); if(!ok)break; } }
+        pthread_mutex_lock(&cn[w_].m); cn[w_].s=-1; pthread_mutex_unlock(&cn[w_].m); close(s); usleep(200000); } return 0; }
 int main(int n,char**v){ int idle=0,only=0; for(int i=1;i<n;i++){ if(!strcmp(v[i],"--recover"))only=1; else if(!strcmp(v[i],"-t")&&i+1<n)snprintf(target,sizeof target,"%s",v[++i]); else if(!strcmp(v[i],"-u")&&i+1<n){ snprintf(target,sizeof target,"%s",v[++i]); isunix=1; } else if(!strcmp(v[i],"-i")&&i+1<n)idle=atoi(v[++i]); else if(!strcmp(v[i],"-k")&&i+1<n){ int f=open(v[++i],O_RDONLY); ssize_t k=f<0?-1:read(f,token,63); if(k<0){ perror(v[i]); return 2; } close(f); while(k&&(token[k-1]=='\n'||token[k-1]=='\r'))token[--k]=0; } else img=v[i]; }
     static char full[PATH_MAX]; if(!img||(!only&&!target[0])){ fprintf(stderr,"usage: nt-fs-disk (-t host:port | -u unixsocket) [-k tokenfile] [-i idle seconds] image.qcow2\n       nt-fs-disk --recover image.qcow2\n"); return 2; } if(!realpath(img,full)){ perror(img); return 2; } img=full;
     const char*rt=getenv("XDG_RUNTIME_DIR"); uint64_t hsh=1469598103934665603ull; for(const char*p=img;*p;p++)hsh=(hsh^(uint8_t)*p)*1099511628211ull; snprintf(dir,sizeof dir,"%s/nt-fs-disk-%016llx",rt?rt:"/tmp",(unsigned long long)hsh); snprintf(raw,sizeof raw,"%s/disk",dir); snprintf(logp,sizeof logp,"%s.nt-fs-disk-log",img); static char o[4096]; if(mkdir(dir,0700)&&errno!=EEXIST){ perror(dir); return 1; } struct stat ds; if(lstat(dir,&ds)||!S_ISDIR(ds.st_mode)||ds.st_uid!=getuid()||(ds.st_mode&077)){ fprintf(stderr,"nt-fs-disk: %s is not ours\n",dir); return 1; }
     /* one session per image. The image server inherits this lock, so after a crash we wait here until it has let go of the image. */
-    snprintf(o,sizeof o,"%.4000s.lock",dir); int lk=open(o,O_CREAT|O_RDWR|O_NOFOLLOW,0600); if(lk<0){ perror(o); return 1; } for(int i=0;flock(lk,LOCK_EX|LOCK_NB);i++){ if(i>=150){ fprintf(stderr,"nt-fs-disk: this image is already being served\n"); return 1; } usleep(100000); } RUN(o,"fusermount3","-uzq",raw);
+    snprintf(o,sizeof o,"%.4000s.lock",dir); int lk=open(o,O_CREAT|O_RDWR|O_NOFOLLOW,0600); if(lk<0){ perror(o); return 1; } for(int i=0;flock(lk,LOCK_EX|LOCK_NB);i++){ if(i>=150){ fprintf(stderr,"nt-fs-disk: this image is already being served\n"); return 3; } usleep(100000); int w=open(raw,O_RDONLY|O_CLOEXEC|O_NONBLOCK); if(w>=0)close(w); /* wakes an image server that slept through its signal */ } RUN(o,"fusermount3","-uzq",raw);
     ntfs_log_set_handler(ntfs_log_handler_stderr); ntfs_log_set_levels(NTFS_LOG_LEVEL_ERROR|NTFS_LOG_LEVEL_CRITICAL|NTFS_LOG_LEVEL_PERROR);
     sigset_t ss; sigemptyset(&ss); sigaddset(&ss,SIGTERM); sigaddset(&ss,SIGINT); sigprocmask(SIG_BLOCK,&ss,0);
-    if(start_image()||find_partition()){ fprintf(stderr,"nt-fs-disk: no readable Windows volume in this image\n"); stop_image(); return 1; } if(replay()){ stop_image(); return 1; } if(only){ stop_image(); return 0; }
+    int si=start_image(); if(si==-2){ stop_image(); return 3; } if(si||find_partition()){ fprintf(stderr,"nt-fs-disk: no readable Windows volume in this image\n"); stop_image(); return 1; } if(replay()){ stop_image(); return 1; } if(only){ stop_image(); return 0; }
     if(getrandom(&instance,8,0)!=8)return 1; instance|=1; for(int i=0;i<NH;i++)ht[i].gen=instance>>32; if(mountv(0)){ fprintf(stderr,"nt-fs-disk: no readable Windows volume in this image\n"); stop_image(); return 1; }
-    lastop=now(); for(int i=0;i<8;i++){ pthread_t t; pthread_create(&t,0,worker,0); pthread_detach(t); } fprintf(stderr,"nt-fs-disk ready\n");
-    for(;;){ struct timespec t={0,300000000}; int s=sigtimedwait(&ss,0,&t); pthread_mutex_lock(&big); double id=now()-lastop; if(s>0||(idle&&id>idle)){ quit=1; break; } if(intx&&id>1)checkpoint(); pthread_mutex_unlock(&big); }
-    for(int i=0;i<NH;i++)if(ht[i].used)hdrop(&ht[i]); int bad=checkpoint(); cool(); bad|=ntfs_umount(vol,FALSE); if(!bad)bad=commit(); stop_image(); if(!bad)unlink(logp); fprintf(stderr,bad?"nt-fs-disk: stopped with errors\n":"nt-fs-disk stopped\n"); fflush(0); _exit(bad!=0); }
+    lastop=now(); for(int i=0;i<NW;i++){ pthread_mutex_init(&cn[i].m,0); cn[i].s=-1; } for(int i=0;i<NW;i++){ pthread_t t; pthread_create(&t,0,worker,(void*)(intptr_t)i); pthread_detach(t); } fprintf(stderr,"nt-fs-disk ready\n");
+    for(;;){ struct timespec t={0,300000000}; int s=sigtimedwait(&ss,0,&t); pthread_mutex_lock(&big); double id=now()-lastop; int used=0; if(idle&&id>idle)for(int i=0;i<NH;i++)used|=ht[i].used; int go=s>0||(idle&&id>idle&&!used); if(!go&&intx&&id>1)checkpoint(); pthread_mutex_unlock(&big); if(!go)continue;
+        /* let running requests finish and take no more; a request that arrives now is answered with "leaving" and done by whoever comes next */
+        double was=lastop; for(int i=0;i<NW;i++)pthread_mutex_lock(&cn[i].m); if(s>0||lastop==was){ quit=1; pthread_mutex_lock(&big); break; } for(int i=0;i<NW;i++)pthread_mutex_unlock(&cn[i].m); }
+    for(int i=0;i<NH;i++)if(ht[i].used)hdrop(&ht[i]); int bad=checkpoint(); cool(); bad|=ntfs_umount(vol,FALSE); if(!bad)bad=commit(); stop_image(); if(!bad){ unlink(logp); BfsRep bye={0,BFS_LEAVING,0}; for(int i=0;i<NW;i++)if(cn[i].s>=0)tx(cn[i].s,&bye,sizeof bye); } fprintf(stderr,bad?"nt-fs-disk: stopped with errors\n":"nt-fs-disk stopped\n"); fflush(0); _exit(bad!=0); }
