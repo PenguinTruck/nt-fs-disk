@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* nt-fs-host wire protocol: the guest connects to the host; each connection carries one request at a time.
+ * Little endian, packed. Paths are WTF-8, relative to the exported root, separated by '/'. */
+#ifndef BFS_PROTO_H
+#define BFS_PROTO_H
+#include <stdint.h>
+#define BFS_MAGIC 0x53464224u
+#define BFS_VERSION 1
+#define BFS_PORT 5560
+#define BFS_IO (1u<<20)               /* largest read or write */
+#define BFS_MSG (BFS_IO+(128u<<10))   /* largest message body */
+enum { OP_GETATTR=1, OP_FGETATTR, OP_READDIR, OP_OPEN, OP_CLOSE, OP_READ, OP_WRITE, OP_APPEND, OP_TRUNC, OP_FTRUNC, OP_FSYNC,
+       OP_MKDIR, OP_UNLINK, OP_RMDIR, OP_RENAME, OP_UTIMENS, OP_READONLY, OP_STATFS, OP_READLINK, OP_SYMLINK, OP_LINK, OP_RESERVE };
+#pragma pack(push,1)
+typedef struct { uint32_t magic, version; uint64_t instance; char token[64]; } BfsHello;                       /* guest -> host */
+typedef struct { uint32_t magic, version; uint64_t session; } BfsWelcome;                                       /* host -> guest */
+typedef struct { uint32_t len, op; uint64_t h, a, b; uint32_t flags, n1; } BfsReq;                              /* body: len bytes; first n1 are path 1 */
+typedef struct { uint32_t len, err; uint64_t a; } BfsRep;                                                       /* err: Win32 error, 0 = ok */
+typedef struct { uint64_t ino, size, alloc; int64_t atime, mtime, ctime, btime; uint32_t attr, nlink, tag, pad; } BfsAttr;  /* FILETIME units */
+typedef struct { BfsAttr st; uint32_t nlen; } BfsDirent;                                                        /* followed by the name */
+#pragma pack(pop)
+enum { BO_READ=1, BO_WRITE=2, BO_CREATE=4, BO_EXCL=8, BO_TRUNC=16, BO_READONLY=32 };
+#endif
