@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -54,7 +55,7 @@ int xpress(const uint8_t*,size_t,uint8_t*,size_t); int lzx(const uint8_t*,size_t
 enum { E_NOENT=2, E_PATH=3, E_ACCESS=5, E_HANDLE=6, E_NOMEM=8, E_PROTECT=19, E_SHARE=32, E_EXISTS=183, E_PARAM=87, E_NAME=123, E_NOTEMPTY=145, E_NOTDIR=267, E_ISDIR=336, E_FULL=112, E_IO=1117, E_FUNC=1, E_NOTLINK=4390, E_MANY=4 };
 static uint32_t we(void){ switch(errno){ case ENOENT:return E_NOENT; case EEXIST:return E_EXISTS; case ENOSPC:return E_FULL; case EACCES:case EPERM:return E_ACCESS; case ENOTDIR:return E_NOTDIR; case EISDIR:return E_ISDIR; case ENOTEMPTY:return E_NOTEMPTY; case ENOMEM:return E_NOMEM; case EINVAL:case ENAMETOOLONG:return E_NAME; case EROFS:return E_PROTECT; case EMLINK:return 1142; case EOPNOTSUPP:return 50; } fprintf(stderr,"nt-fs-disk: %s\n",strerror(errno)); return E_IO; }
 static const char*img, *under;     /* under: with --scratch, the image below the layer */
- static char dir[PATH_MAX], raw[PATH_MAX+8], logp[PATH_MAX+16]; static pid_t qsd; static int dfd=-1; static int64_t poff, psize;
+ static uint64_t logged; static char dir[PATH_MAX], raw[PATH_MAX+8], logp[PATH_MAX+16]; static pid_t qsd; static int dfd=-1; static int64_t poff, psize;
 static ntfs_volume*vol; static int rw, intx, whyro; static double lastop, txstart; static pthread_mutex_t big=PTHREAD_MUTEX_INITIALIZER;
 static double now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec/1e9; }
 
@@ -73,7 +74,8 @@ static int start_image(void){
         struct stat s; if(!stat(raw,&s)&&s.st_size>0)goto up; usleep(10000); }
     return -1;
 up: dfd=open(raw,O_RDWR|O_CLOEXEC); return dfd<0?-1:0; }
-static void stop_image(void){ if(dfd>=0){ fsync(dfd); close(dfd); dfd=-1; } if(qsd>0){ /* it can miss a signal that arrives just before it goes to sleep, so ask again */ for(int i=0;;i++){ if(!(i%20))kill(qsd,i<2000?SIGTERM:SIGKILL); if(waitpid(qsd,0,WNOHANG))break; usleep(i<20?1000:5000); } qsd=0; } char o[512]; RUN(o,"fusermount3","-uzq",raw); unlink(raw); rmdir(dir); }
+static const char*tally;      /* --written: what really went to the SSD (our own writes to the exported disk are not that) */
+static void stop_image(void){ struct rusage ru={0}; if(dfd>=0){ fsync(dfd); close(dfd); dfd=-1; } if(qsd>0){ /* it can miss a signal that arrives just before it goes to sleep, so ask again */ for(int i=0;;i++){ if(!(i%20))kill(qsd,i<2000?SIGTERM:SIGKILL); if(wait4(qsd,0,WNOHANG,&ru))break; usleep(i<20?1000:5000); } qsd=0; } char o[512]; RUN(o,"fusermount3","-uzq",raw); unlink(raw); rmdir(dir); if(tally){ FILE*f=fopen(tally,"w"); if(f){ fprintf(f,"%llu\n",(unsigned long long)(logged+(uint64_t)ru.ru_oublock*512)); fclose(f); } } }
 /* the Windows volume is the largest NTFS partition */
 static int find_partition(void){ uint8_t s[512],e[16384],b[16]; if(pread(dfd,s,512,512)!=512)return -1; int64_t best=0;
     #define TRY(o,l) do{ int64_t O=(o),L=(l); if(L>best&&pread(dfd,b,16,O)==16&&!memcmp(b+3,"NTFS    ",8)){ best=L; poff=O; psize=L; } }while(0)
@@ -138,7 +140,7 @@ static int apply(const uint64_t*no,const uint8_t*d,size_t n){ for(size_t i=0;i<n
 static int commit(void){ if(!pn){ int e=direct?fsync(dfd):0; if(!e)direct=0; return e; }
     if(direct&&fsync(dfd))return -1; size_t hl=(sizeof(Log)+7)&~7ul,tot=hl+pn*8+pn*PG,k=0; uint8_t*b=calloc(1,tot); Pg*v=malloc(pn*sizeof(Pg)); if(!b||!v){ free(b); free(v); errno=ENOMEM; return -1; } for(size_t i=0;i<pcap;i++)if(pg[i].b)v[k++]=pg[i]; qsort(v,k,sizeof(Pg),cmp64);
     Log*l=(void*)b; memcpy(l->magic,"NTFSDSK1",8); l->n=pn; l->poff=poff; l->psize=psize; l->lfoff=lfoff; uint64_t*no=(void*)(b+hl); uint8_t*d=b+hl+pn*8; for(size_t i=0;i<k;i++){ no[i]=v[i].no; memcpy(d+i*PG,v[i].b,PG); } free(v); int r=rall(dfd,l->lf,sizeof l->lf,lfoff); l->sum=sum64(1,b+16,tot-16);
-    int f=r?-1:open(logp,O_CREAT|O_RDWR|O_CLOEXEC,0600); static int made; if(f<0){ free(b); return -1; } r=ftruncate(f,0)||wall(f,b,tot,0)||fdatasync(f); if(!r&&!made){ char t[sizeof logp]; strcpy(t,logp); *strrchr(t,'/')=0; int df=open(t[0]?t:"/",O_RDONLY|O_DIRECTORY|O_CLOEXEC); r=df<0||fsync(df); if(df>=0)close(df); made=!r; }
+    int f=r?-1:open(logp,O_CREAT|O_RDWR|O_CLOEXEC,0600); static int made; if(f<0){ free(b); return -1; } r=ftruncate(f,0)||wall(f,b,tot,0)||fdatasync(f); __atomic_add_fetch(&logged,tot,__ATOMIC_RELAXED); if(!r&&!made){ char t[sizeof logp]; strcpy(t,logp); *strrchr(t,'/')=0; int df=open(t[0]?t:"/",O_RDONLY|O_DIRECTORY|O_CLOEXEC); r=df<0||fsync(df); if(df>=0)close(df); made=!r; }
     if(getenv("NTFSDISK_DIE_IN_APPLY")&&!r){ apply(no,d,pn/2); _exit(77); }
     if(!r)r=apply(no,d,pn)||ftruncate(f,0)||fdatasync(f); int e=errno; close(f); free(b); if(!r){ pclear(); direct=0; } errno=e; return r?-1:0; }
 /* finish a commit that was cut short */
@@ -272,7 +274,7 @@ static void*worker(void*x){ int w_=(int)(intptr_t)x; C*c=calloc(1,sizeof*c); c->
         if(tx(s,&hi,sizeof hi)&&rx(s,&w,sizeof w)&&w.magic==BFS_MAGIC&&w.version==BFS_VERSION){ pthread_mutex_lock(&big); if(w.session!=session){ session=w.session; for(int i=0;i<NH;i++)if(ht[i].used)hdrop(&ht[i]); } pthread_mutex_unlock(&big); pthread_mutex_lock(&cn[w_].m); cn[w_].s=s; pthread_mutex_unlock(&cn[w_].m);
             while(rx(s,&c->q,sizeof c->q)){ if(c->q.len>BFS_MSG||(c->q.len&&!rx(s,c->in,c->q.len)))break; c->r.len=0; c->r.a=0; pthread_mutex_lock(&cn[w_].m); pthread_mutex_lock(&big); c->r.err=doit(c); if(intx&&(now()-txstart>5||pn>16384))checkpoint(); lastop=now(); pthread_mutex_unlock(&big); if(c->r.err)c->r.len=0; int ok=tx(s,&c->r,sizeof c->r)&&tx(s,c->out,c->r.len); pthread_mutex_unlock(&cn[w_].m); if(!ok)break; } }
         pthread_mutex_lock(&cn[w_].m); cn[w_].s=-1; pthread_mutex_unlock(&cn[w_].m); close(s); usleep(200000); } return 0; }
-int main(int n,char**v){ int idle=0,only=0,conly=0; const char*layer=0; for(int i=1;i<n;i++){ if(!strcmp(v[i],"--recover"))only=1; else if(!strcmp(v[i],"-c"))conly=1; else if(!strcmp(v[i],"--scratch")&&i+1<n)layer=v[++i]; else if(!strcmp(v[i],"-t")&&i+1<n)snprintf(target,sizeof target,"%s",v[++i]); else if(!strcmp(v[i],"-u")&&i+1<n){ snprintf(target,sizeof target,"%s",v[++i]); isunix=1; } else if(!strcmp(v[i],"-i")&&i+1<n)idle=atoi(v[++i]); else if(!strcmp(v[i],"-k")&&i+1<n){ int f=open(v[++i],O_RDONLY); ssize_t k=f<0?-1:read(f,token,63); if(k<0){ perror(v[i]); return 2; } close(f); while(k&&(token[k-1]=='\n'||token[k-1]=='\r'))token[--k]=0; } else img=v[i]; }
+int main(int n,char**v){ int idle=0,only=0,conly=0; const char*layer=0; for(int i=1;i<n;i++){ if(!strcmp(v[i],"--recover"))only=1; else if(!strcmp(v[i],"-c"))conly=1; else if(!strcmp(v[i],"--written")&&i+1<n)tally=v[++i]; else if(!strcmp(v[i],"--scratch")&&i+1<n)layer=v[++i]; else if(!strcmp(v[i],"-t")&&i+1<n)snprintf(target,sizeof target,"%s",v[++i]); else if(!strcmp(v[i],"-u")&&i+1<n){ snprintf(target,sizeof target,"%s",v[++i]); isunix=1; } else if(!strcmp(v[i],"-i")&&i+1<n)idle=atoi(v[++i]); else if(!strcmp(v[i],"-k")&&i+1<n){ int f=open(v[++i],O_RDONLY); ssize_t k=f<0?-1:read(f,token,63); if(k<0){ perror(v[i]); return 2; } close(f); while(k&&(token[k-1]=='\n'||token[k-1]=='\r'))token[--k]=0; } else img=v[i]; }
     static char full[PATH_MAX]; if(!img||(!only&&!target[0])){ fprintf(stderr,"usage: nt-fs-disk (-t host:port | -u unixsocket) [-k tokenfile] [-i idle seconds] [-c | --scratch layer.qcow2] image.qcow2\n       nt-fs-disk --recover image.qcow2\n"); return 2; } if(!realpath(img,full)){ perror(img); return 2; } img=full; if(layer){ static char l2[PATH_MAX]; char t[PATH_MAX]; snprintf(t,sizeof t,"%s",layer); char*c=strrchr(t,'/'); const char*nm=strrchr(layer,'/'); nm=nm?nm+1:layer; if(c)*c=0; char d[PATH_MAX]; if(!realpath(c?(c==t?"/":t):".",d)||(size_t)snprintf(l2,sizeof l2,"%s/%s",d,nm)>=sizeof l2){ perror(layer); return 2; } under=img; img=l2; }
     const char*rt=getenv("XDG_RUNTIME_DIR"); uint64_t hsh=1469598103934665603ull; for(const char*p=img;*p;p++)hsh=(hsh^(uint8_t)*p)*1099511628211ull; snprintf(dir,sizeof dir,"%s/nt-fs-disk-%016llx",rt?rt:"/tmp",(unsigned long long)hsh); snprintf(raw,sizeof raw,"%s/disk",dir); snprintf(logp,sizeof logp,"%s.nt-fs-disk-log",img); static char o[4096]; if(mkdir(dir,0700)&&errno!=EEXIST){ perror(dir); return 1; } struct stat ds; if(lstat(dir,&ds)||!S_ISDIR(ds.st_mode)||ds.st_uid!=getuid()||(ds.st_mode&077)){ fprintf(stderr,"nt-fs-disk: %s is not ours\n",dir); return 1; }
     /* one session per image. The image server inherits this lock, so after a crash we wait here until it has let go of the image. */

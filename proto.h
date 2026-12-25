@@ -12,8 +12,9 @@
 enum { OP_GETATTR=1, OP_FGETATTR, OP_READDIR, OP_OPEN, OP_CLOSE, OP_READ, OP_WRITE, OP_APPEND, OP_TRUNC, OP_FTRUNC, OP_FSYNC,
        OP_MKDIR, OP_UNLINK, OP_RMDIR, OP_RENAME, OP_UTIMENS, OP_READONLY, OP_STATFS, OP_READLINK, OP_SYMLINK, OP_LINK, OP_RESERVE,
        /* nt-fs-agent only. FREEZE: stop the user's programs, write everything to disk, list the files in use ("flags TAB program TAB path" lines:
-        * w = cannot be written, d = cannot be deleted or renamed, r = cannot be read), then say goodbye. THAW: let the programs go on. SYNC: write everything to disk. */
-       OP_FREEZE, OP_THAW, OP_SYNC };
+        * w = cannot be written, d = cannot be deleted or renamed, r = cannot be read), then say goodbye. THAW: let the programs go on. SYNC: write everything to disk.
+        * STATS: who wrote how much (nt_fs_stats.c); a = number of the last batch that was stored, flags 1 = up to now */
+       OP_FREEZE, OP_THAW, OP_SYNC, OP_STATS };
 #pragma pack(push,1)
 typedef struct { uint32_t magic, version; uint64_t instance; char token[64]; } BfsHello;                       /* guest -> host */
 typedef struct { uint32_t magic, version; uint64_t session; } BfsWelcome;                                       /* host -> guest */

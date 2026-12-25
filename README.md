@@ -23,6 +23,7 @@ make
 | `-i seconds` | leave after being idle this long, unless files are open |
 | `-c` | check first: leave with code 4 instead of serving a disk that was not cleanly shut down |
 | `--scratch layer.qcow2` | serve through a throw-away layer: everything can be changed, the image is never written, not even when it belongs to a suspended VM. For showing the files of a sleeping Windows |
+| `--written file` | on leaving, store there how many bytes were really written to the image and its log |
 | `--recover` | finish or drop an interrupted change, then exit |
 
 Stop it with `SIGTERM`; it saves everything first, then tells `nt-fs-host` that it is leaving, so requests that arrive meanwhile can safely be repeated elsewhere.
